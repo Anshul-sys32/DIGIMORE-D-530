@@ -3,6 +3,8 @@
 #include <cfgmgr32.h>
 #include <initguid.h>
 #include <usbiodef.h>
+#include <winioctl.h>
+#include <usb.h>
 #include <usbioctl.h>
 #include <devpkey.h>
 #include <cstdio>

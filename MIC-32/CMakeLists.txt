@@ -11,6 +11,7 @@ endif()
 
 add_library(mic32_core INTERFACE)
 target_include_directories(mic32_core INTERFACE src/core)
+target_link_libraries(mic32_core INTERFACE ole32)
 
 add_library(mic32_usb STATIC src/usb/usb_probe.cpp)
 target_include_directories(mic32_usb PUBLIC src/usb)
