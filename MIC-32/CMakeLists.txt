@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.24)
-project(MIC32 VERSION 0.3.0 LANGUAGES CXX)
+project(MIC32 VERSION 0.4.0 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -31,3 +31,5 @@ target_link_libraries(mic32_audio PUBLIC mic32_uac)
 
 add_executable(mic32 src/cli/main.cpp)
 target_link_libraries(mic32 PRIVATE mic32_core mic32_usb mic32_uac mic32_hid mic32_audio)
+add_executable(mic32-studio WIN32 src/gui/studio.cpp)
+target_link_libraries(mic32-studio PRIVATE mic32_core mic32_usb mic32_uac comctl32 shell32 user32 gdi32)

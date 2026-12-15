@@ -1,6 +1,11 @@
 #include "hardware_control.hpp"
 #include "uac_probe.hpp"
 #include <mmdeviceapi.h>
+#include <endpointvolume.h>
+#include <ks.h>
+#include <ksmedia.h>
+#include <iomanip>
+#include <cstring>
 #include <devicetopology.h>
 #include <wrl/client.h>
 #include <array>
@@ -38,7 +43,7 @@ std::wstring widen(const std::string& s) {
     std::wstring w(n,L'\0');
     MultiByteToWideChar(CP_UTF8,MB_ERR_INVALID_CHARS,s.data(),static_cast<int>(s.size()),w.data(),n); return w;
 }
-Domains discover(const std::string& cid) {
+Domains discover(const std::string& cid, ComPtr<IMMDevice>* capture_device=nullptr) {
     auto reports=probe_audio_endpoints(cid,false,false,false);
     const AudioEndpointReport* ep=nullptr;
     for (auto& e:reports) if(e.flow=="Capture" && e.state=="ACTIVE") {
@@ -57,6 +62,7 @@ Domains discover(const std::string& cid) {
     check(CoCreateInstance(__uuidof(MMDeviceEnumerator),nullptr,CLSCTX_ALL,IID_PPV_ARGS(&enumerator)),"Enumerator");
     ComPtr<IMMDevice> device;
     check(enumerator->GetDevice(widen(ep->endpoint_id).c_str(),&device),"GetDevice");
+    if(capture_device) *capture_device=device;
     ComPtr<IDeviceTopology> topo, hw;
     ComPtr<IConnector> connector, peer;
     ComPtr<IPart> root;
@@ -164,6 +170,92 @@ float parse_float(const std::string& s) {
     if(n!=s.size()||!std::isfinite(v)) throw std::invalid_argument("Invalid numeric value");
     return v;
 }
+}
+namespace {
+UiState to_ui(const Snapshot& s, IMMDevice* endpoint) {
+    UiState result;
+    unsigned k=0;
+    for(unsigned i=0;i<3;++i) {
+        result.muted[i]=s[i].muted;
+        for(const auto& v:s[i].levels) result.channels[k++]={v.value,v.lo,v.hi,v.step};
+    }
+    if(endpoint) {
+        ComPtr<IAudioMeterInformation> meter;
+        float p=0;
+        if(SUCCEEDED(endpoint->Activate(__uuidof(IAudioMeterInformation),CLSCTX_ALL,nullptr,&meter)) &&
+           meter && SUCCEEDED(meter->GetPeakValue(&p)) && std::isfinite(p))
+            result.peak=std::clamp(p,0.0f,1.0f);
+    }
+    return result;
+}
+}
+UiState read_ui_state(const std::string& container) {
+    ComPtr<IMMDevice> ep; auto ds=discover(container,&ep); return to_ui(read(ds),ep.Get());
+}
+UiState set_ui_channel(const std::string& container,unsigned ch,float value) {
+    if(ch>=4) throw std::invalid_argument("Invalid channel");
+    ComPtr<IMMDevice> ep; auto ds=discover(container,&ep); auto before=read(ds);
+    unsigned index=std::min(ch,2U), local=ch==3?1:0;
+    auto target=before[index]; target.levels[local].value=quantize(target.levels[local],value);
+    apply(ds,index,before,target,false); return to_ui(read(ds),ep.Get());
+}
+UiState set_ui_mute(const std::string& container,unsigned index,bool muted) {
+    if(index>=3) throw std::invalid_argument("Invalid domain");
+    ComPtr<IMMDevice> ep; auto ds=discover(container,&ep); auto before=read(ds);
+    auto target=before[index]; target.muted=muted;
+    apply(ds,index,before,target,false); return to_ui(read(ds),ep.Get());
+}
+UiState apply_ui_profile(const std::string& container,const UiState& profile) {
+    ComPtr<IMMDevice> ep; auto ds=discover(container,&ep); auto before=read(ds), desired=before;
+    unsigned k=0;
+    for(unsigned i=0;i<3;++i) {
+        desired[i].muted=profile.muted[i];
+        for(auto& v:desired[i].levels) { v.value=quantize(v,profile.channels[k++].value); }
+    }
+    unsigned applied=0;
+    try {
+        for(unsigned i=0;i<3;++i) { auto current=read(ds); apply(ds,i,current,desired[i],false); ++applied; }
+        auto after=read(ds);
+        for(unsigned i=0;i<3;++i) if(!equal(after[i],desired[i])) throw std::runtime_error("Profile final readback mismatch");
+        return to_ui(after,ep.Get());
+    } catch(...) {
+        // Only previously applied domains are restored. A failed apply already attempts its own rollback.
+        try {
+            while(applied) { --applied; auto current=read(ds); apply(ds,applied,current,before[applied],false); }
+            auto after=read(ds);
+            for(unsigned i=0;i<3;++i) if(!equal(before[i],after[i])) throw std::runtime_error("Profile baseline differs");
+        } catch(...) { throw std::runtime_error("Profile failed; rollback unverified, inspect controls manually"); }
+        throw;
+    }
+}
+void probe_ks_adapter(const std::string& container) {
+    ComPtr<IMMDevice> ep; auto domains=discover(container,&ep);
+    ComPtr<IDeviceTopology> topo; ComPtr<IConnector> connector;
+    check(ep->Activate(__uuidof(IDeviceTopology),CLSCTX_ALL,nullptr,&topo),"Endpoint topology");
+    check(topo->GetConnector(0,&connector),"Endpoint connector");
+    LPWSTR adapter_id=nullptr;
+    check(connector->GetDeviceIdConnectedTo(&adapter_id),"Adapter identity");
+    struct Free { LPWSTR p; ~Free(){CoTaskMemFree(p);} } free_id{adapter_id};
+    ComPtr<IMMDeviceEnumerator> en; ComPtr<IMMDevice> adapter;
+    check(CoCreateInstance(__uuidof(MMDeviceEnumerator),nullptr,CLSCTX_ALL,IID_PPV_ARGS(&en)),"Enumerator");
+    check(en->GetDevice(adapter_id,&adapter),"Adapter device");
+    ComPtr<IKsControl> ks;
+    check(adapter->Activate(__uuidof(IKsControl),CLSCTX_ALL,nullptr,&ks),"Adapter IKsControl");
+    // Standard, read-only filter property. No vendor requests or SET operations.
+    KSPROPERTY p{}; p.Set=KSPROPSETID_Topology; p.Id=KSPROPERTY_TOPOLOGY_NODES; p.Flags=KSPROPERTY_TYPE_GET;
+    std::vector<uint8_t> bytes(65536); ULONG got=0;
+    check(ks->KsProperty(&p,sizeof(p),bytes.data(),static_cast<ULONG>(bytes.size()),&got),"KS topology nodes GET");
+    if(got<sizeof(KSMULTIPLE_ITEM)||got>bytes.size()) throw std::runtime_error("Invalid KS node response");
+    auto* header=reinterpret_cast<const KSMULTIPLE_ITEM*>(bytes.data());
+    if(header->Size>got || header->Size<sizeof(KSMULTIPLE_ITEM) || header->Count>(header->Size-sizeof(KSMULTIPLE_ITEM))/sizeof(GUID))
+        throw std::runtime_error("Invalid KS topology list");
+    std::cout<<"Adapter IKsControl accessible; "<<header->Count<<" KS nodes.\n";
+    for(ULONG i=0;i<header->Count;++i) {
+        GUID g{}; std::memcpy(&g,bytes.data()+sizeof(KSMULTIPLE_ITEM)+i*sizeof(GUID),sizeof(g));
+        wchar_t guid[64]{}; StringFromGUID2(g,guid,64);
+        std::cout<<"KS node "<<i<<" "<<wide_to_utf8(guid)<<"\n";
+    }
+    std::cout<<"Read-only standard topology query complete. Vendor extension access not established.\n";
 }
 int hardware_command(const std::string& container,const std::vector<std::string>& args) {
     if(container.empty()) throw std::runtime_error("Device identity unavailable");

@@ -59,6 +59,7 @@ jobs:
         run: |
           $exe = 'build/Release/mic32.exe'
           if (!(Test-Path $exe)) { throw 'mic32.exe not found' }
+          if (!(Test-Path 'build/Release/mic32-studio.exe')) { throw 'mic32-studio.exe not found' }
           $output = & $exe 2>&1 | Out-String
           $code = $LASTEXITCODE
           Write-Host $output
@@ -73,7 +74,7 @@ jobs:
         run: |
           $ErrorActionPreference = 'Stop'
           New-Item -ItemType Directory -Force -Path dist, package | Out-Null
-          Copy-Item build/Release/mic32.exe package/
+          Copy-Item build/Release/mic32.exe, build/Release/mic32-studio.exe package/
           Copy-Item LICENSE, README.md package/
           Compress-Archive -Path package/* -DestinationPath "dist/MIC-32-$env:RELEASE_TAG-windows-x64.zip"
           Get-ChildItem dist/*.zip | ForEach-Object {

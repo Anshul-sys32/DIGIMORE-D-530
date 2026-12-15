@@ -142,6 +142,12 @@ int main(int argc, char* argv[]) {
     if (argc >= 2) {
         const std::string command=argv[1], subcmd=argc>2?argv[2]:"";
         const bool hardware=command=="hardware" && subcmd!="status" && subcmd!="watch";
+        if(command=="extension" && subcmd=="ks-probe") {
+            if(argc!=3) throw std::invalid_argument("Usage: extension ks-probe");
+            auto devices=usb::enumerate_usb_targets(0x37D3,0x0047,true);
+            if(devices.size()!=1||devices[0].container_id.empty()) throw std::runtime_error("Connect exactly one D-530");
+            uac::probe_ks_adapter(devices[0].container_id); return 0;
+        }
         if(command=="analyze") {
             if(argc!=4 || std::string(argv[2])!="--input") throw std::invalid_argument("Usage: analyze --input file.wav");
             audio::analyze(argv[3]); return 0;
@@ -207,7 +213,7 @@ int main(int argc, char* argv[]) {
                   << "  hardware status [--all]\n"
                   << "  hardware watch [--interval 250] [--seconds 120]\n"
                   << "  topology [--graph]\n"
-                  << "  extension probe (read-only)\n"
+                  << "  extension probe | extension ks-probe (read-only)\n"
                   << "  hardware <mic|monitor|headphones> <status|volume DB|mute on/off>\n"
                   << "  hardware headphones balance <-100..100>\n"
                   << "  hardware verify-isolation\n"
