@@ -1,0 +1,74 @@
+DIGIMORE D-530 / MIC-32 Proprietary Freeware License
+Version 1.0
+
+Copyright (c) 2026 Anshul-sys32.
+All rights reserved except as expressly granted below.
+
+1. Scope
+This license applies to original software, source code and documentation
+made available by the copyright holder in this project, unless a file
+expressly states a different license. Third-party components, trademarks,
+firmware and other third-party materials remain subject to their own rights
+and licenses.
+
+2. Free use
+The copyright holder grants every person and organization a worldwide,
+royalty-free, non-exclusive license to download, install, execute and use
+official software releases for lawful personal, educational, research,
+nonprofit, professional and commercial purposes, on any number of devices.
+No payment, subscription or license fee is required for this grant.
+
+Users may make copies for backup and internal deployment. Users may view
+the publicly available project source and documentation for evaluation,
+learning and interoperability research and build the unmodified project
+for their own or their organization's internal use.
+
+3. Redistribution
+Users may share links to the official repository and releases. Users may
+redistribute complete, unmodified official binary releases at no charge,
+provided all copyright notices, license terms and third-party notices
+remain intact, and the releases are not misrepresented as their own or as
+endorsed by the copyright holder.
+
+4. Reserved rights
+Except as expressly permitted above, by applicable third-party licenses,
+by the hosting service's applicable terms, or by mandatory applicable law,
+no permission is granted to modify, publish, redistribute, sublicense,
+sell or incorporate the project's original source code or derivative works
+into other distributed products without prior written permission from the
+copyright holder. No trademark rights are granted.
+
+Commercial use of the software itself is permitted without payment.
+Charging for the software itself or repackaging it for sale is not
+permitted under this license. This does not restrict charging for otherwise
+lawful independent services that use the software.
+
+Public visibility of this repository does not make it open-source
+software. This license does not restrict rights granted by GitHub's Terms
+of Service, including permitted viewing and forking through GitHub, or
+rights that cannot lawfully be restricted.
+
+5. No affiliation
+This project is independent and is not affiliated with, sponsored by or
+endorsed by DIGIMORE, JinAudio or Microsoft. Their respective names and
+marks belong to their owners.
+
+6. Warranty and liability
+THE SOFTWARE AND DOCUMENTATION ARE PROVIDED "AS IS", WITHOUT WARRANTY OF
+ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO WARRANTIES OF
+MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NON-INFRINGEMENT.
+
+TO THE MAXIMUM EXTENT PERMITTED BY APPLICABLE LAW, THE COPYRIGHT HOLDER
+SHALL NOT BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY ARISING
+FROM OR IN CONNECTION WITH THE SOFTWARE OR ITS USE, INCLUDING DATA LOSS,
+AUDIO INTERRUPTIONS OR HARDWARE DAMAGE. NOTHING IN THIS LICENSE EXCLUDES
+OR LIMITS LIABILITY OR CONSUMER RIGHTS WHERE SUCH EXCLUSION OR LIMITATION
+IS PROHIBITED BY LAW.
+
+7. Termination
+The rights granted under this license terminate upon material breach of
+its terms. Lawful use of an acquired copy remains royalty-free while the
+user complies with this license.
+
+For permissions outside this license, contact the maintainer through
+https://github.com/Anshul-sys32/DIGIMORE-D-530.
