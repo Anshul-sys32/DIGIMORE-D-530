@@ -1,0 +1,123 @@
+name: Build and publish MIC-32
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'MIC-32/**'
+      - '.github/workflows/build-publish.yml'
+      - 'LICENSE'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: mic32-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: Windows x64 (MSVC)
+    runs-on: windows-2022
+    timeout-minutes: 20
+    outputs:
+      tag: ${{ steps.version.outputs.tag }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Resolve release version
+        id: version
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $cmake = Get-Content MIC-32/CMakeLists.txt -Raw
+          if ($cmake -notmatch 'project\s*\(\s*MIC32\s+VERSION\s+(\d+\.\d+\.\d+)') {
+            throw 'Cannot determine MIC32 project version.'
+          }
+          $tag = "v$($Matches[1])-alpha.$env:GITHUB_RUN_NUMBER.$env:GITHUB_RUN_ATTEMPT"
+          "tag=$tag" >> $env:GITHUB_OUTPUT
+
+      - name: Configure CMake
+        shell: pwsh
+        run: |
+          cmake -S MIC-32 -B build -G "Visual Studio 17 2022" -A x64 -DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreaded
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Build Release
+        shell: pwsh
+        run: |
+          cmake --build build --config Release --parallel
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Smoke test CLI
+        shell: pwsh
+        run: |
+          $exe = 'build/Release/mic32.exe'
+          if (!(Test-Path $exe)) { throw 'mic32.exe not found' }
+          $output = & $exe 2>&1 | Out-String
+          $code = $LASTEXITCODE
+          Write-Host $output
+          if ($code -ne 0 -or $output -notmatch 'Usage: mic32') {
+            throw "CLI smoke test failed (exit $code)"
+          }
+
+      - name: Package portable release
+        shell: pwsh
+        env:
+          RELEASE_TAG: ${{ steps.version.outputs.tag }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          New-Item -ItemType Directory -Force -Path dist, package | Out-Null
+          Copy-Item build/Release/mic32.exe package/
+          Copy-Item LICENSE, README.md package/
+          Compress-Archive -Path package/* -DestinationPath "dist/MIC-32-$env:RELEASE_TAG-windows-x64.zip"
+          Get-ChildItem dist/*.zip | ForEach-Object {
+            $hash = (Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+            "$hash  $($_.Name)" | Set-Content -Encoding ascii "$($_.FullName).sha256"
+          }
+
+      - name: Upload build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: MIC-32-windows-x64
+          path: dist/*
+          if-no-files-found: error
+          retention-days: 14
+
+  publish:
+    name: Publish GitHub pre-release
+    needs: build
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - name: Download verified build artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: MIC-32-windows-x64
+          path: dist
+
+      - name: Verify SHA-256
+        run: |
+          cd dist
+          sha256sum --check *.sha256
+
+      - name: Create pre-release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RELEASE_TAG: ${{ needs.build.outputs.tag }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          gh release create "$RELEASE_TAG" dist/* \
+            --target "$GITHUB_SHA" \
+            --title "MIC-32 $RELEASE_TAG (Windows x64)" \
+            --prerelease \
+            --notes "Experimental native diagnostics build from commit $GITHUB_SHA. Compiled on Windows x64 and CLI startup smoke-tested. Physical D-530 hardware, audio capture formats and proprietary commands are not validated by CI. No custom driver or installer is included."
