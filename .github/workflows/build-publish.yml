@@ -7,6 +7,7 @@ on:
       - 'MIC-32/**'
       - '.github/workflows/build-publish.yml'
       - 'LICENSE'
+      - 'README.md'
   workflow_dispatch:
 
 permissions:
