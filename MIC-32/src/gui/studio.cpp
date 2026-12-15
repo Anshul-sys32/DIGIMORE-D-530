@@ -163,7 +163,7 @@ LRESULT CALLBACK wnd(HWND w,UINT msg,WPARAM wp,LPARAM lp) {
         app.save=control(L"BUTTON",L"Save profile",BS_PUSHBUTTON|WS_TABSTOP,save_id);
         app.load=control(L"BUTTON",L"Load profile",BS_PUSHBUTTON|WS_TABSTOP,load_id);
         app.refresh=control(L"BUTTON",L"Refresh",BS_PUSHBUTTON|WS_TABSTOP,refresh_id);
-        app.hint=control(L"STATIC",L"Physical knob positions are not readable. Profile load can change all three domains.\nMeter may be idle unless another application is using the microphone.",SS_LEFT);
+        app.hint=control(L"STATIC",L"USB mute does not synchronize the red LED. Touch mute, noise suppression and lighting states are unknown.\nPhysical knobs are independent. Profile load affects all three USB audio domains.",SS_LEFT);
         enabled(); SetTimer(w,1,750,nullptr); launch(Op::poll); return 0;
     }
     case WM_SIZE: layout(LOWORD(lp)); return 0;

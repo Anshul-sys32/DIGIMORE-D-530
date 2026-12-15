@@ -228,7 +228,7 @@ UiState apply_ui_profile(const std::string& container,const UiState& profile) {
         throw;
     }
 }
-void probe_ks_adapter(const std::string& container) {
+void probe_ks_adapter(const std::string& container, bool extension_details) {
     ComPtr<IMMDevice> ep; auto domains=discover(container,&ep);
     ComPtr<IDeviceTopology> topo; ComPtr<IConnector> connector;
     check(ep->Activate(__uuidof(IDeviceTopology),CLSCTX_ALL,nullptr,&topo),"Endpoint topology");
@@ -250,12 +250,63 @@ void probe_ks_adapter(const std::string& container) {
     if(header->Size>got || header->Size<sizeof(KSMULTIPLE_ITEM) || header->Count>(header->Size-sizeof(KSMULTIPLE_ITEM))/sizeof(GUID))
         throw std::runtime_error("Invalid KS topology list");
     std::cout<<"Adapter IKsControl accessible; "<<header->Count<<" KS nodes.\n";
+    std::vector<ULONG> extension_nodes;
     for(ULONG i=0;i<header->Count;++i) {
         GUID g{}; std::memcpy(&g,bytes.data()+sizeof(KSMULTIPLE_ITEM)+i*sizeof(GUID),sizeof(g));
         wchar_t guid[64]{}; StringFromGUID2(g,guid,64);
         std::cout<<"KS node "<<i<<" "<<wide_to_utf8(guid)<<"\n";
+        if(wide_to_utf8(guid)==specific_guid) extension_nodes.push_back(i);
     }
-    std::cout<<"Read-only standard topology query complete. Vendor extension access not established.\n";
+    if(!extension_details) {
+        std::cout<<"Read-only standard topology query complete. Vendor extension access not established.\n";
+        return;
+    }
+    if(extension_nodes.size()!=1) throw std::runtime_error("Expected one device-specific KS node");
+    const ULONG node=extension_nodes.front();
+    auto request=[&](const char* name,KSPROPERTY* property,ULONG property_size,ULONG size) {
+        std::vector<uint8_t> data(size);
+        ULONG returned=0;
+        const HRESULT hr=ks->KsProperty(property,property_size,size?data.data():nullptr,size,&returned);
+        std::cout<<name<<" hr=0x"<<std::hex<<std::setw(8)<<std::setfill('0')<<static_cast<unsigned long>(hr)
+            <<std::dec<<std::setfill(' ')<<" bytes="<<returned;
+        if(SUCCEEDED(hr)&&returned<=size) {
+            data.resize(returned);
+            std::cout<<" data="<<hex_bytes(data.data(),data.size())<<"\n";
+            return std::optional<std::vector<uint8_t>>(std::move(data));
+        }
+        std::cout<<"\n"; return std::optional<std::vector<uint8_t>>{};
+    };
+    std::cout<<"Device-specific KS node="<<node<<"\n";
+    KSPROPERTY sets{}; sets.Set=GUID_NULL; sets.Id=0; sets.Flags=KSPROPERTY_TYPE_SETSUPPORT;
+    auto set_list=request("filter SETSUPPORT",&sets,sizeof(sets),4096);
+    if(set_list && set_list->size()%sizeof(GUID)==0) {
+        for(size_t pos=0;pos<set_list->size();pos+=sizeof(GUID)) {
+            GUID g{}; std::memcpy(&g,set_list->data()+pos,sizeof(g));
+            wchar_t w[64]{}; StringFromGUID2(g,w,64); std::cout<<"Property set "<<wide_to_utf8(w)<<"\n";
+        }
+    }
+    // Query only the documented device-specific property on the identified node.
+    // No arbitrary property IDs, SET operations, USB vendor commands or HID writes.
+    KSNODEPROPERTY q{}; q.Property.Set=KSPROPSETID_Audio; q.Property.Id=KSPROPERTY_AUDIO_DEV_SPECIFIC;
+    q.NodeId=node; q.Reserved=0;
+    q.Property.Flags=KSPROPERTY_TYPE_BASICSUPPORT|KSPROPERTY_TYPE_TOPOLOGY;
+    auto basic=request("DEV_SPECIFIC BASICSUPPORT flags",&q.Property,sizeof(q),sizeof(ULONG));
+    auto detail=request("DEV_SPECIFIC BASICSUPPORT description",&q.Property,sizeof(q),4096);
+    ULONG access=0;
+    if(basic && basic->size()>=sizeof(access)) std::memcpy(&access,basic->data(),sizeof(access));
+    else if(detail&&detail->size()>=sizeof(access)) std::memcpy(&access,detail->data(),sizeof(access));
+    std::cout<<"Advertised GET="<<((access&KSPROPERTY_TYPE_GET)?"yes":"not confirmed")
+        <<" SET="<<((access&KSPROPERTY_TYPE_SET)?"yes (not attempted)":"not confirmed")<<"\n";
+    q.Property.Flags=KSPROPERTY_TYPE_GET|KSPROPERTY_TYPE_TOPOLOGY;
+    // A failed support query is not definitive; try one bounded documented GET.
+    auto current=request("DEV_SPECIFIC GET",&q.Property,sizeof(q),4096);
+    if(!current || current->empty()) {
+        // Some handlers accept only the exact scalar size.
+        current=request("DEV_SPECIFIC GET scalar",&q.Property,sizeof(q),sizeof(ULONG));
+    }
+    if(current && !current->empty()) std::cout<<"Raw value obtained; semantics unknown. Compare against physical states.\n";
+    else std::cout<<"No confirmed readable extension value via this property.\n";
+    std::cout<<"No write operations attempted.\n";
 }
 int hardware_command(const std::string& container,const std::vector<std::string>& args) {
     if(container.empty()) throw std::runtime_error("Device identity unavailable");

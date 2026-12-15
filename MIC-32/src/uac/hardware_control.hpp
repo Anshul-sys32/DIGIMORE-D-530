@@ -12,6 +12,6 @@ UiState read_ui_state(const std::string& container);
 UiState set_ui_channel(const std::string& container, unsigned channel, float value);
 UiState set_ui_mute(const std::string& container, unsigned domain, bool mute);
 UiState apply_ui_profile(const std::string& container, const UiState& profile);
-void probe_ks_adapter(const std::string& container);
+void probe_ks_adapter(const std::string& container, bool extension_details=false);
 int hardware_command(const std::string& container, const std::vector<std::string>& args);
 }

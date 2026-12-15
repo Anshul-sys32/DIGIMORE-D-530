@@ -24,4 +24,6 @@ struct HidPacketEvent {
 std::vector<HidCapsReport> enumerate_hid_targets(uint16_t target_vid, uint16_t target_pid, bool redact_paths = true);
 std::vector<HidPacketEvent> listen_passive_hid(uint16_t target_vid, uint16_t target_pid, uint32_t seconds);
 
+void probe_input_reports();
+
 } // namespace mic32::hid
