@@ -1,0 +1,212 @@
+#include "hardware_control.hpp"
+#include "uac_probe.hpp"
+#include <mmdeviceapi.h>
+#include <devicetopology.h>
+#include <wrl/client.h>
+#include <array>
+#include <algorithm>
+#include <cmath>
+#include <iostream>
+#include <stdexcept>
+#include <sstream>
+using Microsoft::WRL::ComPtr;
+namespace mic32::uac {
+namespace {
+void check(HRESULT hr, const char* what) {
+    if (FAILED(hr)) { std::ostringstream s; s << what << " (HRESULT 0x" << std::hex << static_cast<unsigned long>(hr) << ")"; throw std::runtime_error(s.str()); }
+}
+constexpr const char* volume_guid = "{3A5ACC00-C557-11D0-8A2B-00A0C9255AC1}";
+constexpr const char* mute_guid = "{02B223C0-C557-11D0-8A2B-00A0C9255AC1}";
+constexpr const char* adc_guid = "{4D837FE0-C555-11D0-8A2B-00A0C9255AC1}";
+constexpr const char* dac_guid = "{507AE360-C554-11D0-8A2B-00A0C9255AC1}";
+constexpr const char* specific_guid = "{941C7AC0-C559-11D0-8A2B-00A0C9255AC1}";
+constexpr const char* mix_guid = "{E573ADC0-C555-11D0-8A2B-00A0C9255AC1}";
+constexpr const char* sum_guid = "{DA441A60-C556-11D0-8A2B-00A0C9255AC1}";
+struct Domain {
+    const char* name = "";
+    ComPtr<IAudioVolumeLevel> volume;
+    ComPtr<IAudioMute> mute;
+    unsigned channels = 0;
+};
+struct Channel { float value=0, lo=0, hi=0, step=0; };
+struct State { std::vector<Channel> levels; bool muted=false; };
+using Domains = std::array<Domain,3>;
+using Snapshot = std::array<State,3>;
+std::wstring widen(const std::string& s) {
+    int n=MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS,s.data(),static_cast<int>(s.size()),nullptr,0);
+    if(n<=0) throw std::runtime_error("Invalid endpoint identity");
+    std::wstring w(n,L'\0');
+    MultiByteToWideChar(CP_UTF8,MB_ERR_INVALID_CHARS,s.data(),static_cast<int>(s.size()),w.data(),n); return w;
+}
+Domains discover(const std::string& cid) {
+    auto reports=probe_audio_endpoints(cid,false,false,false);
+    const AudioEndpointReport* ep=nullptr;
+    for (auto& e:reports) if(e.flow=="Capture" && e.state=="ACTIVE") {
+        if(ep) throw std::runtime_error("Ambiguous capture endpoint"); ep=&e;
+    }
+    if(!ep || !ep->hw_volume || !ep->hw_mute) throw std::runtime_error("Verified hardware capture endpoint unavailable");
+    const auto& nodes=ep->topology_nodes;
+    auto by_id=[&](uint32_t id)->const TopologyNodeInfo* {
+        for(auto& n:nodes) if(n.id==id) return &n; return nullptr;
+    };
+    auto neighbor=[&](const std::vector<uint32_t>& ids,const char* guid)->const TopologyNodeInfo* {
+        if(ids.size()!=1) return nullptr; auto n=by_id(ids.front());
+        return n && n->sub_type_guid==guid ? n : nullptr;
+    };
+    ComPtr<IMMDeviceEnumerator> enumerator;
+    check(CoCreateInstance(__uuidof(MMDeviceEnumerator),nullptr,CLSCTX_ALL,IID_PPV_ARGS(&enumerator)),"Enumerator");
+    ComPtr<IMMDevice> device;
+    check(enumerator->GetDevice(widen(ep->endpoint_id).c_str(),&device),"GetDevice");
+    ComPtr<IDeviceTopology> topo, hw;
+    ComPtr<IConnector> connector, peer;
+    ComPtr<IPart> root;
+    check(device->Activate(__uuidof(IDeviceTopology),CLSCTX_ALL,nullptr,&topo),"Topology");
+    check(topo->GetConnector(0,&connector),"Connector");
+    check(connector->GetConnectedTo(&peer),"ConnectedTo");
+    check(peer.As(&root),"Root part");
+    check(root->GetTopologyObject(&hw),"Adapter topology");
+    Domains domains{};
+    const char* names[]={"mic","monitor","headphones"};
+    const char* downstream[]={specific_guid,mix_guid,dac_guid};
+    const char* upstream[]={adc_guid,adc_guid,sum_guid};
+    unsigned expected[]={1,1,2};
+    std::array<uint32_t,3> volume_ids{}, mute_ids{}, source_ids{};
+    for(unsigned i=0;i<3;++i) {
+        const TopologyNodeInfo* v=nullptr; const TopologyNodeInfo* m=nullptr;
+        for(auto& n:nodes) {
+            if(n.sub_type_guid!=volume_guid || !n.has_volume_level || !neighbor(n.outgoing,downstream[i])) continue;
+            auto candidate=neighbor(n.incoming,mute_guid);
+            if(!candidate || !candidate->has_mute || !neighbor(candidate->incoming,upstream[i])) continue;
+            if(v) throw std::runtime_error("Ambiguous volume path");
+            v=&n; m=candidate;
+        }
+        if(!v || !m) throw std::runtime_error("D-530 topology signature mismatch; refusing writes");
+        volume_ids[i]=v->id; mute_ids[i]=m->id; source_ids[i]=m->incoming.front();
+        ComPtr<IPart> vp,mp;
+        check(hw->GetPartById(v->id,&vp),"Volume part");
+        check(hw->GetPartById(m->id,&mp),"Mute part");
+        GUID vg{},mg{}; wchar_t vs[64]{},ms[64]{};
+        check(vp->GetSubType(&vg),"Volume subtype"); check(mp->GetSubType(&mg),"Mute subtype");
+        StringFromGUID2(vg,vs,64); StringFromGUID2(mg,ms,64);
+        if(wide_to_utf8(vs)!=volume_guid || wide_to_utf8(ms)!=mute_guid) throw std::runtime_error("Topology changed");
+        auto& d=domains[i]; d.name=names[i];
+        check(vp->Activate(CLSCTX_ALL,__uuidof(IAudioVolumeLevel),&d.volume),"Volume activation");
+        check(mp->Activate(CLSCTX_ALL,__uuidof(IAudioMute),&d.mute),"Mute activation");
+        UINT count=0; check(d.volume->GetChannelCount(&count),"Channel count");
+        if(count!=expected[i]) throw std::runtime_error("Unexpected channel count");
+        d.channels=count;
+    }
+    if(source_ids[0]!=source_ids[1]) throw std::runtime_error("Capture/monitor do not share expected ADC");
+    for(unsigned i=0;i<3;++i) for(unsigned j=0;j<i;++j)
+        if(volume_ids[i]==volume_ids[j] || mute_ids[i]==mute_ids[j]) throw std::runtime_error("Aliased control paths");
+    return domains;
+}
+Snapshot read(const Domains& ds) {
+    Snapshot s;
+    for(unsigned i=0;i<3;++i) {
+        BOOL mute=FALSE; check(ds[i].mute->GetMute(&mute),"Read mute"); s[i].muted=mute!=FALSE;
+        for(unsigned c=0;c<ds[i].channels;++c) {
+            Channel v; check(ds[i].volume->GetLevel(c,&v.value),"Read level");
+            check(ds[i].volume->GetLevelRange(c,&v.lo,&v.hi,&v.step),"Read range");
+            if(!std::isfinite(v.value)||!std::isfinite(v.lo)||!std::isfinite(v.hi)||!std::isfinite(v.step)||v.step<=0||v.lo>v.hi)
+                throw std::runtime_error("Invalid hardware range");
+            s[i].levels.push_back(v);
+        }
+    }
+    return s;
+}
+bool equal(const State& a,const State& b) {
+    if(a.muted!=b.muted||a.levels.size()!=b.levels.size()) return false;
+    for(size_t i=0;i<a.levels.size();++i) if(std::abs(a.levels[i].value-b.levels[i].value)>0.001f) return false;
+    return true;
+}
+void print(const Domains& ds,const Snapshot& s) {
+    for(unsigned i=0;i<3;++i) {
+        std::cout<<ds[i].name<<" mute="<<(s[i].muted?"on":"off");
+        for(unsigned c=0;c<ds[i].channels;++c) { const auto& v=s[i].levels[c]; std::cout<<" ch"<<c<<"="<<v.value<<" dB ["<<v.lo<<","<<v.hi<<"; step "<<v.step<<"]"; }
+        std::cout<<"\n";
+    }
+}
+float quantize(const Channel& c,float x) {
+    if(!std::isfinite(x)||x<c.lo||x>c.hi) throw std::invalid_argument("Volume outside reported hardware range");
+    return std::clamp(c.lo+std::round((x-c.lo)/c.step)*c.step,c.lo,c.hi);
+}
+void write(const Domain& d,const State& from,const State& to) {
+    for(unsigned c=0;c<d.channels;++c)
+        if(std::abs(from.levels[c].value-to.levels[c].value)>0.001f)
+            check(d.volume->SetLevel(c,to.levels[c].value,nullptr),"Set volume");
+    if(from.muted!=to.muted) check(d.mute->SetMute(to.muted?TRUE:FALSE,nullptr),"Set mute");
+}
+void restore_target(const Domains& ds,unsigned index,const Snapshot& before) {
+    // Restore only the explicitly targeted domain; never silently write another domain.
+    auto now=read(ds);
+    write(ds[index],now[index],before[index]);
+    auto after=read(ds);
+    for(unsigned i=0;i<3;++i) if(!equal(before[i],after[i]))
+        throw std::runtime_error("Rollback not fully verified; inspect all hardware states manually");
+}
+void apply(const Domains& ds,unsigned index,const Snapshot& before,const State& target,bool temporary) {
+    try {
+        write(ds[index],before[index],target);
+        auto after=read(ds);
+        if(!equal(after[index],target)) throw std::runtime_error("Target readback mismatch");
+        for(unsigned i=0;i<3;++i) if(i!=index&&!equal(before[i],after[i]))
+            throw std::runtime_error("Cross-domain change detected");
+    } catch(...) {
+        try { restore_target(ds,index,before); }
+        catch(const std::exception& e) { throw std::runtime_error(std::string("Write failed and rollback unverified: ")+e.what()); }
+        throw;
+    }
+    if(temporary) restore_target(ds,index,before);
+}
+float parse_float(const std::string& s) {
+    size_t n=0; float v=std::stof(s,&n);
+    if(n!=s.size()||!std::isfinite(v)) throw std::invalid_argument("Invalid numeric value");
+    return v;
+}
+}
+int hardware_command(const std::string& container,const std::vector<std::string>& args) {
+    if(container.empty()) throw std::runtime_error("Device identity unavailable");
+    auto ds=discover(container);
+    auto before=read(ds);
+    if(args.size()==1 && args[0]=="verify-isolation") {
+        for(unsigned i=0;i<3;++i) {
+            auto baseline=read(ds); auto target=baseline[i]; bool changed=false;
+            // Attenuation only, to avoid unexpected increases in headphone loudness.
+            for(auto& c:target.levels) {
+                float v=quantize(c,std::max(c.lo,c.value-3.0f));
+                changed|=std::abs(v-c.value)>0.001f; c.value=v;
+            }
+            if(changed) { apply(ds,i,baseline,target,true); std::cout<<ds[i].name<<" volume isolation PASS\n"; }
+            else std::cout<<ds[i].name<<" volume isolation SKIPPED (already at minimum)\n";
+            baseline=read(ds); target=baseline[i];
+            if(!target.muted) { target.muted=true; apply(ds,i,baseline,target,true); std::cout<<ds[i].name<<" mute isolation PASS\n"; }
+            else std::cout<<ds[i].name<<" mute isolation SKIPPED (already muted)\n";
+        }
+        auto after=read(ds);
+        for(unsigned i=0;i<3;++i) if(!equal(before[i],after[i])) throw std::runtime_error("Final baseline changed");
+        std::cout<<"Baseline restored; readback verified.\n"; print(ds,after); return 0;
+    }
+    if(args.size()<2) throw std::invalid_argument("Expected hardware DOMAIN status|volume|mute|balance");
+    unsigned i=3; for(unsigned k=0;k<3;++k) if(args[0]==ds[k].name) i=k;
+    if(i==3) throw std::invalid_argument("Unknown hardware domain");
+    if(args.size()==2&&args[1]=="status") { print(ds,before); return 0; }
+    if(args.size()!=3) throw std::invalid_argument("Expected exactly one control value");
+    auto target=before[i];
+    if(args[1]=="volume") {
+        float v=parse_float(args[2]); for(auto& c:target.levels) c.value=quantize(c,v);
+    } else if(args[1]=="mute") {
+        if(args[2]!="on"&&args[2]!="off") throw std::invalid_argument("Mute must be on or off");
+        target.muted=args[2]=="on";
+    } else if(args[1]=="balance"&&i==2) {
+        float b=parse_float(args[2]); if(b < -100 || b > 100) throw std::invalid_argument("Balance -100..100");
+        const float base=std::max(target.levels[0].value,target.levels[1].value);
+        for(unsigned c=0;c<2;++c) {
+            auto& ch=target.levels[c]; float amount=c==0?std::max(b,0.0f):std::max(-b,0.0f);
+            float top=std::clamp(base,ch.lo,ch.hi);
+            ch.value=quantize(ch,top+(ch.lo-top)*amount/100.0f);
+        }
+    } else throw std::invalid_argument("Unsupported hardware operation");
+    apply(ds,i,before,target,false); print(ds,read(ds)); return 0;
+}
+}

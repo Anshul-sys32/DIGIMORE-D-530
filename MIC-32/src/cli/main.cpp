@@ -3,6 +3,8 @@
 #include "usb_probe.hpp"
 #include "uac_probe.hpp"
 #include "hid_listener.hpp"
+#include "hardware_control.hpp"
+#include "capture.hpp"
 #include <iostream>
 #include <fstream>
 #include <cstring>
@@ -136,6 +138,41 @@ int main(int argc, char* argv[]) {
     if (FAILED(com.hr)) { std::cerr << "COM initialization failed.\n"; return 1; }
     try {
 
+    // Write and recording commands use a strict, D-530-only parser.
+    if (argc >= 2) {
+        const std::string command=argv[1], subcmd=argc>2?argv[2]:"";
+        const bool hardware=command=="hardware" && subcmd!="status" && subcmd!="watch";
+        if(command=="analyze") {
+            if(argc!=4 || std::string(argv[2])!="--input") throw std::invalid_argument("Usage: analyze --input file.wav");
+            audio::analyze(argv[3]); return 0;
+        }
+        if(hardware || command=="capture") {
+            auto devices=usb::enumerate_usb_targets(0x37D3,0x0047,true);
+            if(devices.size()!=1 || devices[0].container_id.empty()) throw std::runtime_error("Connect exactly one D-530");
+            if(hardware) {
+                std::vector<std::string> args; for(int j=2;j<argc;++j) args.emplace_back(argv[j]);
+                return uac::hardware_command(devices[0].container_id,args);
+            }
+            unsigned rate=192000,bits=24,seconds=10; bool exclusive=false; std::string path;
+            auto number=[](const std::string& s) {
+                size_t pos=0; auto n=std::stoul(s,&pos);
+                if(pos!=s.size()||n>1000000UL) throw std::invalid_argument("Invalid numeric argument");
+                return static_cast<unsigned>(n);
+            };
+            for(int j=2;j<argc;++j) {
+                std::string arg=argv[j];
+                if(arg=="--exclusive") exclusive=true;
+                else if(arg=="--rate" && j+1<argc) rate=number(argv[++j]);
+                else if(arg=="--bits" && j+1<argc) bits=number(argv[++j]);
+                else if(arg=="--seconds" && j+1<argc) seconds=number(argv[++j]);
+                else if(arg=="--out" && j+1<argc) path=argv[++j];
+                else throw std::invalid_argument("Unknown or incomplete capture option");
+            }
+            if(!exclusive) throw std::invalid_argument("Explicit --exclusive is required");
+            audio::capture(devices[0].container_id,rate,bits,seconds,path); return 0;
+        }
+    }
+
     uint16_t vid = 0x37D3;
     uint16_t pid = 0x0047;
     bool exclusive_test = false;
@@ -170,7 +207,12 @@ int main(int argc, char* argv[]) {
                   << "  hardware status [--all]\n"
                   << "  hardware watch [--interval 250] [--seconds 120]\n"
                   << "  topology [--graph]\n"
-                  << "  extension probe (read-only)\n";
+                  << "  extension probe (read-only)\n"
+                  << "  hardware <mic|monitor|headphones> <status|volume DB|mute on/off>\n"
+                  << "  hardware headphones balance <-100..100>\n"
+                  << "  hardware verify-isolation\n"
+                  << "  capture --rate 192000 --bits 24 --exclusive --seconds 10 --out test.wav\n"
+                  << "  analyze --input test.wav\n";
         return 0;
     }
 
