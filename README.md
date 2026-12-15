@@ -81,6 +81,18 @@ flowchart TD
 
 Standard UAC 1.0 requests include GET_CUR (81), GET_MIN (82), GET_MAX (83), GET_RES (84), and SET_CUR (01), in hexadecimal. Production access should use supported Windows interfaces rather than bypassing the active class driver. Volume is not necessarily analog preamp gain.
 
+### Independent physical knobs and control isolation (Phase 2 requirement)
+
+The reference D-530 has two physical knobs, one for microphone level and one for headphones. Their exact firmware-side mappings and whether their positions are visible to Windows are not yet verified. Do not infer a mapping from the knob labels, topology node order or matching numerical values.
+
+- Keep three distinct logical control domains: **capture** (UAC feature unit 0x22), **direct monitor/sidetone** (0x23), and **headphone output** (0x21). Do not alias capture and sidetone simply because both originate from the microphone capsule. Do not alias sidetone and headphone output simply because both affect what is heard in headphones.
+- The diagnostic run reported hardware capture volume -24 to 0 dB and headphone endpoint volume -48 to 0 dB, both in 0.0625 dB increments; sidetone range is unknown. Discover ranges and channel counts independently at runtime. A coincident numerical value is valid; shared storage or unintended cross-control writes are not.
+- Identify controls by physical device/container, verified topology path and control identity, not by display name, array order or hard-coded Windows local node ID. Maintain independent current values, mute states, ranges, change notifications, and profile fields. Headphone left/right channel settings must not affect capture.
+- For each physical knob, take a baseline of all reachable volume/mute nodes, move only that knob through several positions, observe endpoint notifications and poll topology readbacks, and compare capture signal level and headphone/monitor output with controlled low-level test signals as appropriate. Repeat in both directions and with the other knob fixed. A knob may operate locally without updating the Windows control value or emitting HID reports.
+- For each software setter, snapshot other reachable control states, set only the intended verified control, read back every reachable domain and restore the original state after testing. Test capture-only changes against sidetone and headphone controls, headphone-only changes against capture and sidetone, and sidetone-only changes against capture and headphone controls. Distinguish expected audible downstream effects from unintended changes to independent control values.
+- Hardware isolation acceptance gate: no software setter writes another domain implicitly. If observed firmware coupling, shared controls or inaccessible knob positions prevent independence or synchronization, expose that limitation explicitly; disable unsupported independent setters rather than simulate hardware values. Physical knob changes must never trigger a software feedback loop or an automatic write to another domain.
+- The headphone endpoint was disabled during the first diagnostic run; enable it for optional playback tests without changing the default output. Do not require it to be enabled for ordinary microphone capture control.
+
 ## Proprietary HID interface
 
 | Report ID | Direction | Payload | Wire report size |
