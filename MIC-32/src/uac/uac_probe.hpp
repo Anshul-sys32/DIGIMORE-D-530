@@ -15,6 +15,11 @@ struct FormatTestResult {
     std::string closest_match;
 };
 
+struct ChannelLevel {
+    uint32_t channel = 0;
+    std::optional<float> level, minimum, maximum, step;
+};
+
 struct TopologyNodeInfo {
     uint32_t id = 0;
     std::string name;
@@ -22,6 +27,13 @@ struct TopologyNodeInfo {
     bool has_volume_level = false;
     bool has_mute = false;
     bool has_ks_control = false;
+    std::vector<ChannelLevel> levels;
+    std::optional<bool> mute_state;
+    std::vector<uint32_t> incoming, outgoing;
+    bool device_specific = false;
+    std::optional<uint16_t> property_type;
+    std::string property_hex;
+    std::optional<long> property_read_hr;
 };
 
 struct AudioEndpointReport {
@@ -39,6 +51,8 @@ struct AudioEndpointReport {
     float vol_step_db = 0.0f;
     float current_vol_db = 0.0f;
     bool current_mute = false;
+    bool volume_read_ok = false;
+    bool mute_read_ok = false;
     std::string mix_format;
     std::vector<TopologyNodeInfo> topology_nodes;
     std::vector<FormatTestResult> format_matrix;
@@ -47,6 +61,6 @@ struct AudioEndpointReport {
 std::vector<AudioEndpointReport> probe_audio_endpoints(
     const std::string& filter_container_id,
     bool run_exclusive_probe,
-    bool redact_ids = true);
+    bool redact_ids = true, bool include_formats = true);
 
 } // namespace mic32::uac

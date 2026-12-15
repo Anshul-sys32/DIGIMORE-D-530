@@ -8,6 +8,8 @@
 #include <ksmedia.h>
 #include <wrl/client.h>
 #include <cstdio>
+#include <cmath>
+#include <algorithm>
 
 using Microsoft::WRL::ComPtr;
 
@@ -105,6 +107,62 @@ std::vector<TopologyNodeInfo> inspect_topology(IMMDevice* dev) {
         ComPtr<IKsControl> ks;
         info.has_ks_control = SUCCEEDED(sub_part->Activate(CLSCTX_ALL, __uuidof(IKsControl), &ks));
 
+        if (vol) {
+            UINT channels = 0;
+            if (SUCCEEDED(vol->GetChannelCount(&channels)) && channels <= 64) {
+                for (UINT c = 0; c < channels; ++c) {
+                    ChannelLevel level;
+                    level.channel = c;
+                    float v = 0, lo = 0, hi = 0, step = 0;
+                    if (SUCCEEDED(vol->GetLevel(c, &v)) && std::isfinite(v)) level.level = v;
+                    if (SUCCEEDED(vol->GetLevelRange(c, &lo, &hi, &step)) &&
+                        std::isfinite(lo) && std::isfinite(hi) && std::isfinite(step)) {
+                        level.minimum = lo; level.maximum = hi; level.step = step;
+                    }
+                    info.levels.push_back(level);
+                }
+            }
+        }
+        if (mute) {
+            BOOL value = FALSE;
+            if (SUCCEEDED(mute->GetMute(&value))) info.mute_state = value != FALSE;
+        }
+        auto read_edges = [&](bool incoming, std::vector<uint32_t>& ids) {
+            ComPtr<IPartsList> parts;
+            HRESULT hr = incoming ? sub_part->EnumPartsIncoming(&parts) : sub_part->EnumPartsOutgoing(&parts);
+            UINT count = 0;
+            if (FAILED(hr) || !parts || FAILED(parts->GetCount(&count))) return;
+            for (UINT k = 0; k < count; ++k) {
+                ComPtr<IPart> adjacent;
+                UINT id = 0;
+                if (SUCCEEDED(parts->GetPart(k, &adjacent)) && adjacent && SUCCEEDED(adjacent->GetLocalId(&id)))
+                    ids.push_back(id);
+            }
+            std::sort(ids.begin(), ids.end());
+        };
+        read_edges(true, info.incoming);
+        read_edges(false, info.outgoing);
+        ComPtr<IDeviceSpecificProperty> specific;
+        info.device_specific = SUCCEEDED(sub_part->Activate(CLSCTX_ALL, __uuidof(IDeviceSpecificProperty), &specific));
+        if (specific) {
+            VARTYPE type = VT_EMPTY;
+            if (SUCCEEDED(specific->GetType(&type))) {
+                info.property_type = type;
+                switch (type) {
+                case VT_I1: case VT_UI1: case VT_I2: case VT_UI2:
+                case VT_I4: case VT_UI4: case VT_INT: case VT_UINT:
+                case VT_I8: case VT_UI8: case VT_R4: case VT_R8: case VT_BOOL: {
+                    uint8_t bytes[16]{};
+                    DWORD size = sizeof(bytes);
+                    HRESULT hr = specific->GetValue(bytes, &size);
+                    info.property_read_hr = hr;
+                    if (SUCCEEDED(hr) && size <= sizeof(bytes)) info.property_hex = hex_bytes(bytes, size);
+                    break;
+                }
+                default: break;
+                }
+            }
+        }
         nodes.push_back(std::move(info));
     }
     return nodes;
@@ -183,9 +241,10 @@ std::vector<FormatTestResult> run_format_matrix(IMMDevice* dev, bool is_capture,
 std::vector<AudioEndpointReport> probe_audio_endpoints(
     const std::string& filter_container_id,
     bool run_exclusive_probe,
-    bool redact_ids) {
+    bool redact_ids, bool include_formats) {
 
     std::vector<AudioEndpointReport> reports;
+    if (filter_container_id.empty()) return reports;
     ComPtr<IMMDeviceEnumerator> enumerator;
     if (FAILED(CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL, IID_PPV_ARGS(&enumerator)))) {
         return reports;
@@ -248,13 +307,13 @@ std::vector<AudioEndpointReport> probe_audio_endpoints(
                     rep.hw_meter = (mask & ENDPOINT_HARDWARE_SUPPORT_METER) != 0;
                 }
                 ep_vol->GetVolumeRange(&rep.vol_min_db, &rep.vol_max_db, &rep.vol_step_db);
-                ep_vol->GetMasterVolumeLevel(&rep.current_vol_db);
+                rep.volume_read_ok = SUCCEEDED(ep_vol->GetMasterVolumeLevel(&rep.current_vol_db)) && std::isfinite(rep.current_vol_db);
                 BOOL muted = FALSE;
-                ep_vol->GetMute(&muted);
+                rep.mute_read_ok = SUCCEEDED(ep_vol->GetMute(&muted));
                 rep.current_mute = (muted != FALSE);
             }
 
-            if (state == DEVICE_STATE_ACTIVE) {
+            if (include_formats && state == DEVICE_STATE_ACTIVE) {
                 ComPtr<IAudioClient> client;
                 if (SUCCEEDED(dev->Activate(__uuidof(IAudioClient), CLSCTX_ALL, nullptr, &client))) {
                     WAVEFORMATEX* mix = nullptr;

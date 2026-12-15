@@ -6,6 +6,9 @@
 #include <iostream>
 #include <fstream>
 #include <cstring>
+#include <chrono>
+#include <thread>
+#include <stdexcept>
 
 using namespace mic32;
 
@@ -19,11 +22,25 @@ bool parse_vidpid(const std::string& arg, uint16_t& vid, uint16_t& pid) {
     return true;
 }
 
-std::string build_full_json(uint16_t vid, uint16_t pid, bool exclusive_formats, bool redact) {
-    auto usb_devs = usb::enumerate_usb_targets(vid, pid, redact);
+template<typename T>
+std::string nullable_number(const std::optional<T>& value) {
+    if (!value) return "null";
+    std::ostringstream o;
+    o << std::setprecision(9) << *value;
+    return o.str();
+}
+std::string id_array(const std::vector<uint32_t>& ids) {
+    std::ostringstream o; o << "[";
+    for (size_t i = 0; i < ids.size(); ++i) { if (i) o << ","; o << ids[i]; }
+    o << "]"; return o.str();
+}
+std::string build_full_json(uint16_t vid, uint16_t pid, bool exclusive_formats, bool redact,
+    bool controls_only = false, const std::vector<usb::UsbDeviceReport>* cached = nullptr) {
+    auto usb_devs = cached ? *cached : usb::enumerate_usb_targets(vid, pid, redact);
+    if (usb_devs.size() > 1) throw std::runtime_error("Multiple matching devices; connect exactly one D-530.");
     std::string cid = usb_devs.empty() ? "" : usb_devs[0].container_id;
-    auto audio_eps = uac::probe_audio_endpoints(cid, exclusive_formats, redact);
-    auto hid_devs = hid::enumerate_hid_targets(vid, pid, redact);
+    auto audio_eps = uac::probe_audio_endpoints(cid, exclusive_formats, redact, !controls_only);
+    auto hid_devs = controls_only ? std::vector<hid::HidCapsReport>{} : hid::enumerate_hid_targets(vid, pid, redact);
 
     std::ostringstream out;
     out << "{\n  \"schemaVersion\": 1,\n";
@@ -35,7 +52,7 @@ std::string build_full_json(uint16_t vid, uint16_t pid, bool exclusive_formats, 
             << "      \"pid\": \"" << std::setw(4) << u.pid << "\",\n"
             << "      \"revision\": \"" << std::setw(4) << u.rev << "\",\n" << std::dec
             << "      \"friendlyName\": \"" << json_escape(u.friendly_name) << "\",\n"
-            << "      \"containerId\": \"" << json_escape(u.container_id) << "\",\n"
+            << "      \"containerId\": \"" << json_escape(redact ? "[REDACTED_CONTAINER_ID]" : u.container_id) << "\",\n"
             << "      \"service\": \"" << json_escape(u.service) << "\",\n"
             << "      \"descriptorStatus\": \"" << json_escape(u.descriptor_status) << "\",\n"
             << "      \"rawConfigHex\": \"" << hex_bytes(u.raw_config_descriptor.data(), u.raw_config_descriptor.size()) << "\"\n"
@@ -52,8 +69,8 @@ std::string build_full_json(uint16_t vid, uint16_t pid, bool exclusive_formats, 
             << "      \"hwVolume\": " << (a.hw_volume ? "true" : "false") << ",\n"
             << "      \"hwMute\": " << (a.hw_mute ? "true" : "false") << ",\n"
             << "      \"volRangeDb\": [" << a.vol_min_db << ", " << a.vol_max_db << ", " << a.vol_step_db << "],\n"
-            << "      \"currentVolDb\": " << a.current_vol_db << ",\n"
-            << "      \"currentMute\": " << (a.current_mute ? "true" : "false") << ",\n"
+            << "      \"currentVolDb\": " << (a.volume_read_ok ? nullable_number(std::optional<float>{a.current_vol_db}) : "null") << ",\n"
+            << "      \"currentMute\": " << (a.mute_read_ok ? (a.current_mute ? "true" : "false") : "null") << ",\n"
             << "      \"mixFormat\": \"" << json_escape(a.mix_format) << "\",\n"
             << "      \"topologyNodes\": [\n";
         for (size_t n = 0; n < a.topology_nodes.size(); ++n) {
@@ -63,7 +80,24 @@ std::string build_full_json(uint16_t vid, uint16_t pid, bool exclusive_formats, 
                 << "\", \"subType\": \"" << json_escape(node.sub_type_guid)
                 << "\", \"vol\": " << (node.has_volume_level ? "true" : "false")
                 << ", \"mute\": " << (node.has_mute ? "true" : "false")
-                << ", \"ks\": " << (node.has_ks_control ? "true" : "false") << "}"
+                << ", \"ks\": " << (node.has_ks_control ? "true" : "false")
+                << ", \"muteState\": " << (node.mute_state ? (*node.mute_state ? "true" : "false") : "null")
+                << ", \"incoming\": " << id_array(node.incoming)
+                << ", \"outgoing\": " << id_array(node.outgoing)
+                << ", \"deviceSpecific\": " << (node.device_specific ? "true" : "false")
+                << ", \"propertyType\": " << nullable_number(node.property_type)
+                << ", \"propertyReadHr\": " << nullable_number(node.property_read_hr)
+                << ", \"propertyHex\": \"" << node.property_hex << "\""
+                << ", \"channels\": [";
+            for (size_t c = 0; c < node.levels.size(); ++c) {
+                const auto& v = node.levels[c];
+                if (c) out << ",";
+                out << "{\"channel\":" << v.channel << ",\"levelDb\":" << nullable_number(v.level)
+                    << ",\"minDb\":" << nullable_number(v.minimum)
+                    << ",\"maxDb\":" << nullable_number(v.maximum)
+                    << ",\"stepDb\":" << nullable_number(v.step) << "}";
+            }
+            out << "]}"
                 << (n + 1 < a.topology_nodes.size() ? "," : "") << "\n";
         }
         out << "      ],\n      \"formats\": [\n";
@@ -99,23 +133,28 @@ std::string build_full_json(uint16_t vid, uint16_t pid, bool exclusive_formats, 
 
 int main(int argc, char* argv[]) {
     ComScope com;
+    if (FAILED(com.hr)) { std::cerr << "COM initialization failed.\n"; return 1; }
+    try {
 
     uint16_t vid = 0x37D3;
     uint16_t pid = 0x0047;
     bool exclusive_test = false;
     bool redact = true;
     uint32_t listen_sec = 60;
+    uint32_t interval_ms = 250;
     std::string out_file;
 
     for (int i = 1; i < argc; ++i) {
         if (strcmp(argv[i], "--vidpid") == 0 && i + 1 < argc) {
-            parse_vidpid(argv[++i], vid, pid);
+            if (!parse_vidpid(argv[++i], vid, pid)) throw std::invalid_argument("Invalid VID:PID");
         } else if (strcmp(argv[i], "--exclusive-test") == 0) {
             exclusive_test = true;
         } else if (strcmp(argv[i], "--no-redact") == 0) {
             redact = false;
         } else if (strcmp(argv[i], "--seconds") == 0 && i + 1 < argc) {
             listen_sec = static_cast<uint32_t>(std::stoul(argv[++i]));
+        } else if (strcmp(argv[i], "--interval") == 0 && i + 1 < argc) {
+            interval_ms = static_cast<uint32_t>(std::stoul(argv[++i]));
         } else if (strcmp(argv[i], "--out") == 0 && i + 1 < argc) {
             out_file = argv[++i];
         }
@@ -127,7 +166,11 @@ int main(int argc, char* argv[]) {
                   << "  topology [--vidpid 37D3:0047]\n"
                   << "  formats [--query-only | --exclusive-test]\n"
                   << "  hid listen [--seconds 60]\n"
-                  << "  export [--out diagnostic.json] [--no-redact]\n";
+                  << "  export [--out diagnostic.json] [--no-redact]\n"
+                  << "  hardware status [--all]\n"
+                  << "  hardware watch [--interval 250] [--seconds 120]\n"
+                  << "  topology [--graph]\n"
+                  << "  extension probe (read-only)\n";
         return 0;
     }
 
@@ -138,14 +181,55 @@ int main(int argc, char* argv[]) {
         return 0;
     }
 
+    const std::string sub = argc > 2 ? argv[2] : "";
+    if (cmd == "hardware" || cmd == "extension" || cmd == "topology") {
+        if ((cmd == "hardware" && sub != "status" && sub != "watch") ||
+            (cmd == "extension" && sub != "probe"))
+            throw std::invalid_argument("Unsupported hardware/extension command; read-only diagnostics only.");
+        auto devices = usb::enumerate_usb_targets(vid, pid, redact);
+        if (devices.size() != 1 || devices[0].container_id.empty())
+            throw std::runtime_error("Expected exactly one matching device with valid container identity.");
+        if (cmd == "hardware" && sub == "watch") {
+            if (interval_ms < 100 || interval_ms > 10000 || listen_sec == 0 || listen_sec > 3600)
+                throw std::invalid_argument("Watch requires interval 100..10000 ms and seconds 1..3600.");
+            using clock = std::chrono::steady_clock;
+            const auto start = clock::now();
+            const auto end = start + std::chrono::seconds(listen_sec);
+            std::string previous;
+            unsigned changes = 0;
+            do {
+                auto snapshot = build_full_json(vid, pid, false, redact, true, &devices);
+                if (snapshot != previous) {
+                    const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(clock::now() - start).count();
+                    std::cout << "Snapshot at " << ms << " ms\n" << snapshot << std::flush;
+                    previous = std::move(snapshot);
+                    ++changes;
+                }
+                const auto next = clock::now() + std::chrono::milliseconds(interval_ms);
+                std::this_thread::sleep_until(next < end ? next : end);
+            } while (clock::now() < end);
+            std::cout << "Watch complete: " << changes << " snapshots (including baseline).\n";
+            return 0;
+        }
+        std::cout << build_full_json(vid, pid, false, redact, true, &devices);
+        return 0;
+    }
+    if (cmd != "probe" && cmd != "formats" && cmd != "export")
+        throw std::invalid_argument("Unknown command.");
     std::string json = build_full_json(vid, pid, exclusive_test, redact);
     if (cmd == "export" && !out_file.empty()) {
         std::ofstream f(out_file, std::ios::binary);
         f << json;
+        f.close();
+        if (!f) throw std::runtime_error("Diagnostic export failed");
         std::cout << "Exported diagnostic baseline to " << out_file << "\n";
     } else {
         std::cout << json;
     }
 
     return 0;
+    } catch (const std::exception& e) {
+        std::cerr << e.what() << '\n';
+        return 1;
+    }
 }

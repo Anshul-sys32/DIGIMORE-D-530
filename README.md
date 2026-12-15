@@ -233,3 +233,7 @@ Primary device evidence: USB Device Tree Viewer report for D-530 revision 0001 a
 Copyright © 2026 Anshul-sys32. All rights reserved except for the express permissions in the [Proprietary Freeware License](LICENSE).
 
 Free to use for everyone, including commercial users. Proprietary source rights remain with the owner. Third-party components retain their own licenses. DIGIMORE and JinAudio are names of their respective owners; no affiliation or endorsement is implied.
+
+## Phase 2 diagnostic preview (v0.2.0)
+
+Read-only commands: `mic32 hardware status --all`, `mic32 hardware watch --interval 250 --seconds 120`, `mic32 topology --graph`, `mic32 extension probe`. These output per-node/channel values, mute readbacks (null when unavailable), neighboring topology IDs and scalar device-specific property readback where exposed. Watch polls and emits snapshots only on changes, including the initial baseline. Node IDs are local to the adapter, not physical knob identities. No setters, proprietary writes or audio stream capture are enabled in this preview. Default export redacts container IDs; matching uses internal identity.
